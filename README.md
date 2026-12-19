@@ -1,31 +1,49 @@
-# Cudy TR3600 V1 刷机实录：从零搭建 Mac 编译环境，给 OpenWrt 内置 OpenClash
+**English** · [简体中文](README.zh-CN.md) · [Agent Skill](skills/tr3600-openwrt/SKILL.md)
 
-拿到 Cudy TR3600 V1 后，我原本只想刷入官方过渡固件，再装一个 OpenClash。拆开镜像才发现，计划使用的几个内核模块没有预装，快照仓库里也找不到同一构建的版本。于是我在 Apple Silicon Mac 上从源码编译了一份固件，把插件、代理核心和内核模块一起装进去。
+# Building OpenWrt with OpenClash for the Cudy TR3600 V1 on an Apple Silicon Mac
 
-编译完成后还有一道题。新内核和根文件系统都比原厂示例里的卷大，能刷吗？我在过渡固件的升级脚本里找到了卷重建逻辑，再用实机数据算了一遍。最终这台路由器从 Slot 0 启动，系统识别出两个无线频段，可写空间还剩约 122 MiB。
+[![Cudy TR3600 V1 · BE3600 Wi-Fi 7 Travel Router](https://cdn.shopify.com/s/files/1/0673/4748/0820/files/TR3600_EN_1464x600-1.jpg?v=1783041627)](https://www.cudy.com/en-us/products/tr3600-1-0)
 
-> **适用范围**　本文只在 Cudy TR3600 V1.0（R126）上验证过。第二次刷写会覆盖这台设备的原厂槽位，并重建两个系统共享的数据卷。另一个槽的卷仍然存在，但自动回退和 TFTP 救砖均未实测。仅想编译固件的读者可以在第 2 节结束时停下，全程无需连接路由器。
+*Product image courtesy of [Cudy](https://www.cudy.com/en-us/products/tr3600-1-0).*
 
-### 先看全程：两次刷写，中间有一道检查
+My original plan was to install OpenClash on Cudy’s intermediate firmware. The image lacked several kernel modules I needed, and the snapshot repository had already moved on. I ended up compiling OpenWrt with the matching modules, the LuCI plugin and the Mihomo core in one image.
+
+The resulting kernel and root filesystem were both larger than the volumes in Cudy’s example. Could they fit? I checked how the intermediate firmware recreates UBI volumes and calculated the space from the live router. The new build booted from Slot 0, detected both Wi-Fi bands and left about 122 MiB writable.
+
+> **Scope and risk** — I tested one Cudy TR3600 V1.0 (R126). The second flash overwrites the stock slot on this unit and recreates the shared data volume. The other slot’s volumes survived. Automatic rollback and TFTP recovery remain untested. **Building only?** Stop after section 2. No router connection is needed.
+
+<details>
+<summary>Build with an agent (optional)</summary>
+
+Review the English skill, copy the entire `skills/tr3600-openwrt` folder to `~/.codex/skills/`, then start a new Codex session. This example stops after local inspection and never connects to the router.
+
+```text
+Use $tr3600-openwrt to build and verify the TR3600 V1 image locally.
+Report the SHA-256, archive members and package checks. Do not access or flash a router.
+```
+
+</details>
+
+### Two flashes with a checkpoint in between
 
 ```mermaid
 flowchart TD
-    A["第 1 节 · 核对 TR3600 V1.0<br/>下载原厂固件和开发包，准备 Docker"]
-    B["第 2 节 · 在 Mac 上编译并校验<br/>导出自编译的 sysupgrade.bin"]
-    C["备份原厂配置，准备恢复镜像<br/>用网线直连 LAN 口"]
-    D["第 3 节 · 第一次刷写<br/>在原厂后台上传官方过渡固件"]
-    E{"过渡系统从 Slot 1 启动？<br/>目标是 Slot 0，UBI 空间足够？"}
-    F{"第 4 节 · 上传自编译镜像到 /tmp<br/>两端 SHA-256 一致且 sysupgrade -T 通过？"}
-    G["第二次刷写 · 执行 sysupgrade -n<br/>覆盖 Slot 0，重建共享数据卷"]
-    H["重启验收 · 确认从 Slot 0 启动<br/>检查内核、UBI 卷、OpenClash 和 Mihomo"]
-    X["停止刷写<br/>核对差异，不强制升级"]
+    A["1 · Verify TR3600 V1.0<br/>Get stock firmware, developer files and Docker"]
+    B["2 · Build and verify on the Mac<br/>Export the sysupgrade image"]
+    C["Back up settings and prepare recovery<br/>Connect directly by LAN cable"]
+    D["3 · First flash in the stock UI<br/>Use Cudy’s intermediate firmware"]
+    E{"Running Slot 1, targeting Slot 0<br/>and enough UBI space?"}
+    F{"4 · Stage the custom image in /tmp<br/>Hashes match and sysupgrade -T passes?"}
+    G["Second flash · sysupgrade -n<br/>Overwrite Slot 0 and recreate shared data"]
+    H["Verify Slot 0 after reboot<br/>Check kernel, volumes, OpenClash and Mihomo"]
+    X["Stop and investigate<br/>Never force an upgrade"]
     A --> B
-    B -->|只需编译| Done(["到此结束"])
-    B -->|继续刷机| C --> D --> E
-    E -->|是| F
-    E -->|否或不确定| X
-    F -->|是| G --> H
-    F -->|否或不确定| X
+    B -->|Build only| Done(["Done"])
+    B -->|Install| C --> D --> E
+    E -->|Yes| F
+    E -->|No or unknown| X
+    F -->|Yes| G --> H
+    F -->|No or unknown| X
     classDef write fill:#fff1dc,stroke:#b45309,color:#713406
     classDef stop fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
     classDef done fill:#dcfce7,stroke:#15803d,color:#14532d
@@ -34,40 +52,40 @@ flowchart TD
     class H,Done done
 ```
 
-## 1. 动手前，先准备设备资料和编译环境
+## 1. Prepare the hardware files and build environment
 
-### 认准硬件版本，分清四种文件
+### Check the hardware revision and identify the four files
 
-我从原厂后台确认了硬件版本和固件版本 `2.5.19-20260708-144409`，然后去 [Cudy TR3600 1.0 下载中心](https://www.cudy.com/zh-cn/pages/download-center/tr3600-1-0) 下载同版本的原厂固件和 OpenWrt 开发包。开发包里有 `readme.txt`、`TR3600v1_dts/R126.dts`、相关设备树文件、UBI 补丁和过渡固件。
+I checked the stock UI for the hardware revision and firmware version `2.5.19-20260708-144409`. I downloaded the matching stock image and OpenWrt developer package from the [Cudy TR3600 1.0 download center](https://www.cudy.com/en-us/pages/download-center/tr3600-1-0). The package includes `readme.txt`, `TR3600v1_dts/R126.dts`, related device tree files, a UBI patch and the intermediate firmware.
 
-| 文件 | 来源与用途 |
+| File | Where it comes from and when to use it |
 |---|---|
-| `backup-TR3600-日期.bin` | 在原厂后台导出的个人配置，单独保管，不能当固件上传 |
-| `TR3600-R126-2.5.19-20260708-144409-sysupgrade.bin` | 原厂固件包中解压出的系统镜像，留作恢复准备 |
-| `cudy_tr3600-v1-sysupgrade_260715.bin` | 开发包的 `Intermediate firmware` 目录中，第一次升级用 |
-| `openwrt-…-squashfs-sysupgrade.bin` | 第 2 节自行编译的镜像，只在过渡系统通过检查后使用 |
+| `backup-TR3600-date.bin` | Settings exported from the stock UI. Keep private. Never upload as firmware. |
+| `TR3600-R126-2.5.19-20260708-144409-sysupgrade.bin` | Extracted stock image. Keep a copy for recovery. |
+| `cudy_tr3600-v1-sysupgrade_260715.bin` | Under `Intermediate firmware` in the developer package. Use for the first flash. |
+| `openwrt-…-squashfs-sysupgrade.bin` | Built in section 2. Use only after checking the intermediate system. |
 
-过渡固件运行 OpenWrt 25.12-SNAPSHOT-CUDY，内核 6.12.93。它的 `/etc/apk/world` 中有 LuCI、Dropbear、firewall4 和普通版 dnsmasq，缺少我准备使用的 `kmod-tun`、`kmod-nft-tproxy` 和 `kmod-nft-socket`。当时的 [OpenWrt 快照模块仓库](https://downloads.openwrt.org/releases/25.12-SNAPSHOT/targets/mediatek/filogic/kmods/) 已没有匹配构建，所以我放弃了在过渡系统上拼装依赖的做法。
+The intermediate firmware runs OpenWrt 25.12-SNAPSHOT-CUDY on Linux 6.12.93. I found LuCI, Dropbear, firewall4 and standard dnsmasq in `/etc/apk/world`. The image lacked `kmod-tun`, `kmod-nft-tproxy` and `kmod-nft-socket`. The [OpenWrt snapshot module repository](https://downloads.openwrt.org/releases/25.12-SNAPSHOT/targets/mediatek/filogic/kmods/) no longer carried a matching build when I checked. Building everything together resolved that dependency problem.
 
-### 固定本次构建的版本
+### Versions used in this build
 
-| 组件 | 本次使用的版本 |
+| Component | Version |
 |---|---|
-| OpenWrt | [25.12 分支，bfcd088](https://github.com/openwrt/openwrt/commit/bfcd088626c4a6006c0e794318dfa6bf59a5a164)，Linux 6.12.122 |
-| 设备适配 | [社区 PR #24596](https://github.com/openwrt/openwrt/pull/24596)，补丁提交 `046aec0` |
-| 编译目标 | `mediatek/filogic`，设备 `cudy_tr3600-v1`，软件包架构 `aarch64_cortex-a53` |
-| OpenClash | [0.48.002，e553e82](https://github.com/vernesong/OpenClash/commit/e553e82e01c697aefbe1555261a503f425e00ccd) |
-| Mihomo | [v1.19.35，Linux ARM64](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) |
+| OpenWrt | [25.12 branch, bfcd088](https://github.com/openwrt/openwrt/commit/bfcd088626c4a6006c0e794318dfa6bf59a5a164), Linux 6.12.122 |
+| Board support | [Community PR #24596](https://github.com/openwrt/openwrt/pull/24596), patch commit `046aec0` |
+| Target | `mediatek/filogic`, device `cudy_tr3600-v1`, package architecture `aarch64_cortex-a53` |
+| OpenClash | [0.48.002, e553e82](https://github.com/vernesong/OpenClash/commit/e553e82e01c697aefbe1555261a503f425e00ccd) |
+| Mihomo | [v1.19.35, Linux ARM64](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35) |
 
-我最初把这份面向 Linux 6.12 的补丁往 OpenWrt 主线上应用，网口配置文件 `02_network` 的上下文已经变了。切回对应的 25.12 源码后补丁通过。**本次使用社区补丁提供的板级适配，没有再把开发包里的 R126 设备树和 UBI 补丁叠加进去。** 如果换用更新源码，先看是否已经原生支持该机型。
+I first tried applying the Linux 6.12 patch to OpenWrt main. The surrounding code in `02_network` had changed. The patch applied cleanly on the matching 25.12 revision. **I used the board support in the community patch alone.** I left the vendor R126 device tree and UBI patch out of this build. If you use newer sources, check for native support first.
 
-### 在 Mac 上新建 Linux 工作区
+### Create a Linux workspace on the Mac
 
-我使用 [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) 的 Apple Silicon 版本。先启动 Docker Desktop，等 `docker info` 能显示 Server。实际编译时容器可用内存约 7.7 GiB，遇到过内存不足。下面按至少两个可用 CPU、约 8 GiB 内存来安排并发，磁盘建议预留几十 GiB，尤其要检查 Docker 虚拟磁盘的可用空间。
+Install [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) for Apple Silicon. Start it and wait for `docker info` to show the server. My container had about 7.7 GiB of usable RAM and hit an out-of-memory error. The concurrency settings below assume at least two available CPUs and about 8 GiB of RAM. Reserve several dozen GiB of free space and check Docker’s virtual disk as well.
 
-下面的命令按本次构建记录整理成一条从空目录开始的复现路径。为方便重做，我把当时分散执行的步骤改为固定提交，并用独立的 Debian 容器。命令按 **Mac 终端、容器、路由器** 标明执行位置。
+I consolidated the commands from my build log into a clean setup with pinned revisions and a dedicated Debian container. Each step specifies whether it runs on the Mac, inside the container or on the router.
 
-**Mac 终端**　源码放在 Docker 卷里，避免 macOS 默认文件系统对大小写的处理影响构建。只有导出目录映射到 Mac。首次执行请使用空目录和未占用的容器名。
+**Mac terminal.** Keep sources on a case-sensitive Linux filesystem in a Docker volume. Only the output directory is shared with macOS. Start with an empty directory, a fresh volume and an unused container name.
 
 ```bash
 mkdir -p "$HOME/tr3600-build/out"
@@ -79,7 +97,7 @@ docker run -d --name tr3600-builder \
 docker exec -it tr3600-builder bash
 ```
 
-**容器内，root 用户**　安装依赖并建立普通编译用户。若拉取软件包失败，先解决容器的联网问题。
+**Container, as root.** Install dependencies and create an unprivileged build user. Resolve any network or package download errors before proceeding.
 
 ```bash
 set -e
@@ -94,13 +112,13 @@ df -h /work
 su - builder
 ```
 
-后续编译都在这个普通用户的 Bash 中运行。如果中途退出，回到 Mac 终端执行 `docker start tr3600-builder` 和 `docker exec -it -u builder -w /work tr3600-builder bash`，再进入上次的工作目录。不要为续编重新创建容器或清空工作卷。
+Run the remaining build commands in the new user’s Bash shell. To resume later, run `docker start tr3600-builder` and `docker exec -it -u builder -w /work tr3600-builder bash` on the Mac, then return to the directory where you stopped. Keep the existing container and volume.
 
-## 2. 从空目录编译到导出固件
+## 2. Build and export the firmware
 
-### 取得源码，验证设备补丁
+### Fetch the sources and verify the board patch
 
-**容器内，builder 用户**　为了让下文的相对路径一致，源码目录统一用 `/work/openwrt`。下面定义的函数只获取指定提交。若某一步失败，先查明原因，别让后面的命令在错误目录继续执行。
+**Container, as builder.** The commands use `/work/openwrt` as the source directory. The helper fetches each pinned commit. If a step fails, investigate before running commands that depend on the current directory.
 
 ```bash
 set -euo pipefail
@@ -125,11 +143,11 @@ git apply ../tr3600.patch
 grep -F 'define Device/cudy_tr3600-v1' target/linux/mediatek/image/filogic.mk
 ```
 
-PR 的下载地址可能随提交更新而变化。上面校验的是我本地保存的补丁原件。如果哈希不同，先对照提交和补丁内容，尤其是设备树、网口映射和固件打包规则。不要删掉校验后直接刷机。
+GitHub can change the patch served at that URL as the PR evolves. The digest identifies my saved copy. If it differs, compare the commit, device tree, Ethernet mapping and image recipe before continuing. Keep the digest check in place.
 
-### 准备软件源、插件和核心
+### Prepare the feeds, plugin and core
 
-下面三条软件源记录来自本次产物的 `feeds.buildinfo`。固定它们可以减少同一分支随时间变化造成的差异。
+These three feed revisions come from the firmware’s `feeds.buildinfo`. Pinning them reduces variation between builds.
 
 ```bash
 cd /work/openwrt
@@ -151,9 +169,9 @@ chmod 755 files/etc/openclash/core/clash_meta
 files/etc/openclash/core/clash_meta -v
 ```
 
-OpenClash 是管理插件，Mihomo 是执行代理的核心。源码树里 `files/` 下的内容会出现在固件根目录里。这里的容器和目标都是 Linux ARM64，因此可以先运行核心检查版本。不要把订阅、密码或 SSH 私钥打进镜像。
+OpenClash manages the configuration and Mihomo handles traffic. OpenWrt copies the source tree’s `files/` contents into the firmware root. Both this container and the target run Linux ARM64, so I could check the core version directly. Keep subscriptions, passwords and private keys out of the image.
 
-### 写入配置并确认选项生效
+### Resolve and verify the configuration
 
 ```bash
 cd /work/openwrt
@@ -177,17 +195,17 @@ CONFIG
 cp ../config.seed .config
 make defconfig
 while IFS= read -r option; do
-  grep -Fxq "$option" .config || { echo "配置未生效 $option"; exit 1; }
+  grep -Fxq "$option" .config || { echo "Missing option: $option"; exit 1; }
 done < ../config.seed
 ```
 
-我第一次只选了 LuCI 的中文翻译包，生成完整配置后它又被取消。补上 `CONFIG_LUCI_LANG_zh_Hans=y` 后才通过检查。上面的循环也会检查目标设备和需要的内核模块，避免编译完才发现选项丢了。
+This build includes Simplified Chinese for LuCI. Selecting the translation package alone initially caused it to disappear during configuration. Adding `CONFIG_LUCI_LANG_zh_Hans=y` fixed it. The loop also catches missing board and module selections before compilation.
 
-### 编译和排查内存不足
+### Compile and diagnose memory pressure
 
-第一次构建失败，最后一行只有 `Error 2`。向前翻日志才看到 `c++: fatal error: Killed signal terminated program cc1plus`，容器的 `/sys/fs/cgroup/memory.events` 里还记录了 `oom_kill 2`。外层改成 `make -j1` 后仍有失败，问题出在 Rust 宿主工具内部的 LLVM 构建。
+My first failure ended with `Error 2`. Earlier in the log, `c++: fatal error: Killed signal terminated program cc1plus` pointed to the compiler. The container’s `/sys/fs/cgroup/memory.events` recorded `oom_kill 2`. Even `make -j1` at the top level failed during the nested LLVM build for the Rust host tools.
 
-我保留了已编译的目录，用 `taskset` 单独限制这一步的 CPU，确认内部 Ninja 使用 `-j 2`，再恢复其他包的并发。下面直接采用成功时的组合。先看 `taskset -pc $$`，若允许的 CPU 不含 0、1，就换成实际可用的编号。
+I kept the build directory, limited CPU affinity for that one step and confirmed that Ninja used `-j 2`. Other packages could then use more parallelism. Check `taskset -pc $$` first. Substitute two allowed CPU IDs if 0 and 1 are unavailable.
 
 ```bash
 cd /work/openwrt
@@ -199,11 +217,11 @@ taskset -c 0,1 make -j2 package/feeds/packages/rust/host/compile V=s \
 make -j4 2>&1 | tee /work/build.log
 ```
 
-需要排错时，在同一目录用 `make -j1 V=s` 重现失败，先找最早的具体错误。LLVM 显示的 `2171/2310` 只代表这一轮 Ninja 构建的进度，之后还有 Rust、Cargo、软件包和镜像打包。
+To diagnose a failure, run `make -j1 V=s` in the same directory and find the first specific error. The counter `2171/2310` only described that Ninja phase. Rust, Cargo, packages and image assembly still followed.
 
-### 检查产物并导出到 Mac
+### Inspect the artifacts and export them to the Mac
 
-**容器内，builder 用户**　检查软件包清单、镜像哈希和 TAR 目录。只复制本机型的升级镜像，避免误选同目录里的 `initramfs-kernel.bin`。
+**Container, as builder.** Check the package manifest, checksum and TAR members. Export just the board’s upgrade image to avoid confusing it with `initramfs-kernel.bin`.
 
 ```bash
 cd /work/openwrt/bin/targets/mediatek/filogic
@@ -218,27 +236,27 @@ cp "$image" "$base.manifest" feeds.buildinfo /out/
 sha256sum "$image" > /out/firmware.sha256
 ```
 
-**Mac 终端，另开窗口**　确认导出文件与容器内一致。
+**Mac terminal, new window.** Verify the exported image against the checksum generated inside the container.
 
 ```bash
 cd "$HOME/tr3600-build/out"
 shasum -a 256 -c firmware.sha256
 ```
 
-本次镜像为 37,427,475 字节，SHA-256 为 `fa7c101bf491a808ce5846f1059fc5a02d68f9f5c2f2ad615514c8e0c1fc3b43`。这是实测样本的标识。自己编译时，以本次导出的 `firmware.sha256` 为准。清单能证明插件已打包，单独放进 `files/` 的 Mihomo 还要另外核实，我在首次启动后运行了核心的版本命令。
+My image was 37,427,475 bytes with SHA-256 `fa7c101bf491a808ce5846f1059fc5a02d68f9f5c2f2ad615514c8e0c1fc3b43`. Use your own `firmware.sha256` for your build. The manifest verifies installed packages. Check the separately copied Mihomo binary by running its version command after boot.
 
-## 3. 刷入官方过渡固件，判断第二次升级能否继续
+## 3. Install the intermediate firmware and check the upgrade path
 
-### 第一次写入之前
+### Before the first flash
 
-1. 从原厂后台导出配置。下载匹配硬件版本的原厂固件，核对压缩包内的 MD5。保留原件，把解压得到的系统镜像另存为 `recovery.bin`。
-2. 准备网线和可运行 TFTP 服务器的电脑。[Cudy 官方恢复说明](https://www.cudy.com/en-hk/blogs/faq/how-to-recovery-the-cudy-router-from-openwrt-firmware-to-cudy-official-firmware) 使用 LAN 口、服务器地址 `192.168.1.88` 和文件名 `recovery.bin`。这是恢复时的参数，正常升级时电脑仍用 DHCP。两份固件里都能找到对应字符串，但我没有实际执行救砖。
-3. 电脑直连路由器 LAN 口，确认供电稳定。本机原厂管理地址为 `192.168.10.1`。在本地升级页只上传 `cudy_tr3600-v1-sysupgrade_260715.bin`。如果页面报告不兼容，在这里停止。
-4. 等路由器自行重启，重新获取地址。本次电脑拿到了 `192.168.1.x`，网关变为 `192.168.1.1`。通过实际网关进入 LuCI。首次登录时设置管理密码，并在可信的直连网络中操作。
+1. Export settings in the stock UI. Download the stock firmware for your revision and check the MD5 supplied in the archive. Keep the original and save a separate copy of the extracted firmware as `recovery.bin`.
+2. Prepare an Ethernet cable and a computer capable of serving TFTP. [Cudy’s recovery procedure](https://www.cudy.com/en-hk/blogs/faq/how-to-recovery-the-cudy-router-from-openwrt-firmware-to-cudy-official-firmware) uses a LAN port, server address `192.168.1.88` and `recovery.bin`. Keep the computer on DHCP during normal installation. I found the recovery strings in both stock and intermediate images but did not test recovery.
+3. Connect directly to a LAN port and ensure stable power. My stock gateway was `192.168.10.1`. In the stock local upgrade page, upload only `cudy_tr3600-v1-sysupgrade_260715.bin`. Stop if the UI reports incompatibility.
+4. Wait for the router to reboot and renew the computer’s DHCP lease. My computer obtained a `192.168.1.x` address with gateway `192.168.1.1`. Open LuCI at the actual gateway. Set an administrator password on first login over the trusted wired connection.
 
-### 读出当前槽、目标槽和 UBI 容量
+### Identify the active slot, target volumes and UBI capacity
 
-**Mac 终端**　用 `networksetup -listallhardwareports` 确认有线接口名称。我的 USB 网卡是 `en8`，其他电脑不一定相同。
+**Mac terminal.** Identify your wired interface with `networksetup -listallhardwareports`. My USB adapter was `en8`. Substitute your actual interface and gateway.
 
 ```bash
 ipconfig getifaddr en8
@@ -246,7 +264,7 @@ ipconfig getoption en8 router
 ssh root@192.168.1.1
 ```
 
-**过渡系统 SSH**　下面的命令只读取设备信息。
+**SSH on the intermediate system.** These commands only read state.
 
 ```sh
 ubus call system board
@@ -259,45 +277,45 @@ df -h /tmp
 grep -nE 'ubirmvol|ubimkvol|dual_boot' /lib/upgrade/nand.sh
 ```
 
-| 检查项 | 这台机器的实际结果 |
+| Check | Observed on my router |
 |---|---|
-| 板型与版本 | `cudy,tr3600-v1`，25.12-SNAPSHOT-CUDY，6.12.93 |
-| 双启动 | `dual_boot` 为 `Y`，`dual_boot.current_slot=1` |
-| 正在运行 | `boot_image_slot=1`，`kernel2` 和 `rootfs2` |
-| 计划写入 | `upgrade_image_slot=0`，`kernel` 和 `rootfs` |
-| UBI | 每个逻辑擦除块（LEB）126,976 字节，空闲 275 个，坏块 0 个 |
-| 临时目录 | `/tmp` 可用约 243 MiB，足够存放升级文件 |
+| Board and release | `cudy,tr3600-v1`, 25.12-SNAPSHOT-CUDY, Linux 6.12.93 |
+| Dual boot | `dual_boot` was `Y`, `dual_boot.current_slot=1` |
+| Active | `boot_image_slot=1`, `kernel2` and `rootfs2` |
+| Upgrade target | `upgrade_image_slot=0`, `kernel` and `rootfs` |
+| UBI | 126,976 bytes per logical eraseblock (LEB), 275 free, zero bad blocks |
+| Staging | About 243 MiB available in `/tmp`, enough for my image |
 
-**为什么要核对槽号？** 这个版本的过渡固件在 `nand_upgrade_tar()` 末尾检测到双启动后，直接把 `dual_boot.current_slot` 设为 0，并将 `dual_boot.slot_0_invalid` 清零。脚本写的是固定值。只有确认当前运行在 Slot 1，才能按这篇文章的路径覆盖 Slot 0。如果板型、当前槽、目标卷或升级逻辑与上表不符，先停下来重新核对。
+**Why check the slot?** In this intermediate firmware, the dual-boot branch at the end of `nand_upgrade_tar()` explicitly sets `dual_boot.current_slot` to 0 and clears `dual_boot.slot_0_invalid`. It hardcodes the destination. Verify that Slot 1 is running before following this path to overwrite Slot 0. Stop if the board, slot, target volumes or upgrade logic differ.
 
-### 第二次刷写会改动哪些卷
+### What the second flash changes
 
-| UBI 卷 | 第一次刷写后 | 第二次刷写后 |
+| UBI volumes | After the first flash | After the second flash |
 |---|---|---|
-| Slot 0 · `kernel` / `rootfs` | 原厂系统，等待覆盖 | **自编译 OpenWrt，当前启动** |
-| Slot 1 · `kernel2` / `rootfs2` | **官方过渡系统，当前启动** | 两个卷仍在，未验证回退 |
-| 共享的 `rootfs_data` | 保存可写数据 | 删除后重建，旧配置会丢失 |
+| Slot 0 · `kernel` / `rootfs` | Stock system, about to be overwritten | **Custom OpenWrt, active** |
+| Slot 1 · `kernel2` / `rootfs2` | **Intermediate firmware, active** | Both volumes remain. Rollback untested. |
+| Shared `rootfs_data` | Holds writable data | Recreated, losing old settings |
 
-这也解释了为什么保留 Slot 1 仍然需要备份。即使能切回旧系统，它读到的共享数据卷也已经换过了。
+Even if the old system boots again, it will see a different data volume. Keep your backup off the device.
 
-### 36 MiB 镜像的容量怎么算
+### Will the 36 MiB image fit?
 
-`tar -tvf` 列出的 `kernel` 和 `root` 是两个独立文件。过渡固件的 `nand_upgrade_prepare_ubi()` 删除目标卷和共享的 `rootfs_data`，再按镜像字节数用 `ubimkvol -s` 重建内核和 SquashFS 卷，最后重建数据卷。原有卷大小因此不是固定上限，原数据卷的内容也不能指望保留。
+The `kernel` and `root` members from `tar -tvf` are separate payloads. On this device `nand_upgrade_prepare_ubi()` removes the target volumes and shared `rootfs_data`, then uses `ubimkvol -s` to recreate the kernel and SquashFS volumes at the required sizes. It recreates the data volume last. This allows larger images at the cost of the previous writable data.
 
-计算时使用实测的 LEB 大小。每个卷分别向上取整，不能直接用整个 TAR 的大小除以块大小。
+Divide each member’s length by the measured usable LEB size and round up **separately**. The overall TAR size includes packaging.
 
-| Slot 0 卷 | 原有 LEB | 镜像字节数 | 所需 LEB | 增量 |
+| Slot 0 volume | Old LEBs | Payload bytes | Required LEBs | Additional LEBs |
 |---|---:|---:|---:|---:|
 | kernel | 30 | 4,538,356 | 36 | 6 |
 | rootfs | 245 | 32,880,640 | 259 | 14 |
 
-两个卷合计需要额外 **20 个 LEB，约 2.42 MiB**。当时设备有 275 个空闲 LEB，约 33.3 MiB。即使保留原有数据卷的容量预算也够用。这个结果只回答空间问题，启动和回退还要分开判断。
+The increase was **20 LEBs, about 2.42 MiB**. With 275 free LEBs (about 33.3 MiB), there was space even after budgeting for the original data volume. This checks capacity alone. Bootability and recovery still need separate verification.
 
-## 4. 上传自编译镜像，预检后再写入
+## 4. Stage, validate and flash the custom build
 
-### 先完成两端校验
+### Verify both copies
 
-**Mac 终端，另开窗口**　从第 2 节导出目录传输镜像。使用 SSH 标准输入，过渡系统不需要安装 SFTP 服务。下面用固定临时文件名方便演示，如果文件已存在则停止，避免覆盖。
+**Mac terminal, new window.** Transfer the exported image over SSH standard input. This works without an SFTP server. The fixed temporary filename is for this example. The command refuses to overwrite an existing file.
 
 ```bash
 cd "$HOME/tr3600-build/out"
@@ -307,30 +325,30 @@ ssh root@192.168.1.1 'set -C; cat > /tmp/tr3600.bin' < "$image"
 cat firmware.sha256
 ```
 
-**过渡系统 SSH**　先比较下面命令输出的哈希与 Mac 上的值，完全一致后再做预检。
+**SSH on the intermediate system.** Compare the first command’s digest with the Mac copy. Run the preflight only after they match.
 
 ```sh
 sha256sum /tmp/tr3600.bin
 sysupgrade -T /tmp/tr3600.bin && echo TEST_OK
 ```
 
-本次输出了 `verifying sysupgrade tar file integrity` 和 `TEST_OK`。预检通过说明升级程序接受这份镜像，不保证一定能启动。**哈希不符、没有出现 TEST_OK，或上一节的槽位和空间检查未通过，都不要继续。** 不要使用 `-F` 强制刷入。
+I saw `verifying sysupgrade tar file integrity` and `TEST_OK`. This establishes that the upgrade tool accepted the file. It cannot predict a successful boot. **Stop on a hash mismatch, missing TEST_OK, or a failed slot or capacity check.** Never force the upgrade with `-F`.
 
-### 第二次写入
+### Second flash
 
-下面是全文唯一一条在路由器命令行直接写入新系统的命令。`-n` 表示不保留当前配置。执行前确认已经准备好恢复文件，刷写过程中保持供电。
+The following command writes the new system to flash. The `-n` option discards existing settings. Confirm the recovery files are ready and keep power connected throughout.
 
 ```sh
 sysupgrade -n /tmp/tr3600.bin
 ```
 
-终端先显示 `Commencing upgrade. Closing all shell sessions.`，随后又出现 `ubus ... Connection failed`。单凭连接断开无法判断写入结果。我没有断电或重复执行升级，等网口重新上线、电脑拿到地址后，再通过网关检查系统。
+The terminal printed `Commencing upgrade. Closing all shell sessions.` followed by `ubus ... Connection failed`. A dropped session alone cannot establish success or failure. I left the power connected, waited for Ethernet and DHCP to recover, then checked the system through its gateway without repeating the write.
 
-重建数据卷后，这台设备生成了新的 SSH 主机密钥。如果 SSH 报主机身份变化，先确认网线直连、网关、设备身份和新指纹。身份未核实前不要关闭主机密钥检查。
+Recreating the data volume changed the router’s SSH host key. If SSH warns about a changed identity, verify the physical connection, gateway, device identity and new fingerprint before trusting the key. Keep host-key checks enabled.
 
-### 首次启动验收
+### First-boot checks
 
-在新系统设置 root 密码后，通过 SSH 检查实际启动的内核、槽位、卷大小和插件。下面只读取状态，不会启动代理。
+Set the root password on the new system. Over SSH, check the running kernel, boot slot, volume sizes, packages and radios. These commands leave the proxy stopped if it was disabled.
 
 ```sh
 ubus call system board
@@ -344,15 +362,14 @@ apk list --installed | grep -E '^(luci-app-openclash|kmod-nft-tproxy|kmod-tun)-'
 uci show wireless | grep -E '\.band=|\.disabled='
 ```
 
-| 验收项 | 实测结果 |
+| Check | Result |
 |---|---|
-| 系统 | OpenWrt 25.12-SNAPSHOT r0-bfcd088，Linux 6.12.122 |
-| 启动槽 | Slot 0，`kernel` 和 `rootfs` |
-| 重建后的卷 | kernel 36 LEB，rootfs 259 LEB，与刷写前计算一致 |
-| 另一槽 | `kernel2` 和 `rootfs2` 仍在，未验证能否回退 |
-| 可写空间 | `/overlay` 可用约 122 MiB |
-| 插件与核心 | OpenClash 0.48.002 已安装，Mihomo v1.19.35 能运行并输出版本 |
-| 无线 | 识别出 2.4 GHz 和 5 GHz，首次启动默认未启用 |
+| System | OpenWrt 25.12-SNAPSHOT r0-bfcd088, Linux 6.12.122 |
+| Boot slot | Slot 0, `kernel` and `rootfs` |
+| Recreated volumes | 36 LEBs for kernel and 259 for rootfs, matching the calculation |
+| Other slot | `kernel2` and `rootfs2` remained. Rollback untested. |
+| Writable space | About 122 MiB free on `/overlay` |
+| Plugin and core | OpenClash 0.48.002 installed, Mihomo v1.19.35 executed successfully |
+| Radios | Both 2.4 GHz and 5 GHz detected, initially disabled |
 
-这次刷机最有用的验证，是把启动前后的数字对上了。内核从 6.12.93 变成 6.12.122，启动槽从 1 切到 0，两个新卷实际占用的块数也和计算一致。至此可以确认自编译镜像已在这台 TR3600 上启动，内置插件和核心都在。以后再次升级时，仍需检查**当时正在运行的系统**如何选择目标卷，不能把这次过渡固件的写入逻辑直接套到下一次升级。
-
+The kernel changed from 6.12.93 to 6.12.122, the boot slot switched from 1 to 0, and both volume sizes matched my calculations. Together these checks confirmed the custom image was running with its plugin and core. For any future upgrade, inspect the scripts on the **currently running system**. The intermediate firmware’s slot selection logic applies only to that stage.

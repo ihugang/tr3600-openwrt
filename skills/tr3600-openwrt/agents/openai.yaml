@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cudy TR3600 V1 OpenWrt"
+  short_description: "Build, inspect, and stage TR3600 V1 firmware"
+  default_prompt: "Use $tr3600-openwrt to review my device and build plan, then report what is safe to do before any flash write."
