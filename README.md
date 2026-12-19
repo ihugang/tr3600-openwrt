@@ -6,6 +6,34 @@
 
 > **适用范围**　本文只在 Cudy TR3600 V1.0（R126）上验证过。第二次刷写会覆盖这台设备的原厂槽位，并重建两个系统共享的数据卷。另一个槽的卷仍然存在，但自动回退和 TFTP 救砖均未实测。仅想编译固件的读者可以在第 2 节结束时停下，全程无需连接路由器。
 
+### 先看全程：两次刷写，中间有一道检查
+
+```mermaid
+flowchart TD
+    A["第 1 节 · 核对 TR3600 V1.0<br/>下载原厂固件和开发包，准备 Docker"]
+    B["第 2 节 · 在 Mac 上编译并校验<br/>导出自编译的 sysupgrade.bin"]
+    C["备份原厂配置，准备恢复镜像<br/>用网线直连 LAN 口"]
+    D["第 3 节 · 第一次刷写<br/>在原厂后台上传官方过渡固件"]
+    E{"过渡系统从 Slot 1 启动？<br/>目标是 Slot 0，UBI 空间足够？"}
+    F{"第 4 节 · 上传自编译镜像到 /tmp<br/>两端 SHA-256 一致且 sysupgrade -T 通过？"}
+    G["第二次刷写 · 执行 sysupgrade -n<br/>覆盖 Slot 0，重建共享数据卷"]
+    H["重启验收 · 确认从 Slot 0 启动<br/>检查内核、UBI 卷、OpenClash 和 Mihomo"]
+    X["停止刷写<br/>核对差异，不强制升级"]
+    A --> B
+    B -->|只需编译| Done(["到此结束"])
+    B -->|继续刷机| C --> D --> E
+    E -->|是| F
+    E -->|否或不确定| X
+    F -->|是| G --> H
+    F -->|否或不确定| X
+    classDef write fill:#fff1dc,stroke:#b45309,color:#713406
+    classDef stop fill:#fee2e2,stroke:#b91c1c,color:#7f1d1d
+    classDef done fill:#dcfce7,stroke:#15803d,color:#14532d
+    class D,G write
+    class X stop
+    class H,Done done
+```
+
 ## 1. 动手前，先准备设备资料和编译环境
 
 ### 认准硬件版本，分清四种文件
@@ -241,6 +269,16 @@ grep -nE 'ubirmvol|ubimkvol|dual_boot' /lib/upgrade/nand.sh
 | 临时目录 | `/tmp` 可用约 243 MiB，足够存放升级文件 |
 
 **为什么要核对槽号？** 这个版本的过渡固件在 `nand_upgrade_tar()` 末尾检测到双启动后，直接把 `dual_boot.current_slot` 设为 0，并将 `dual_boot.slot_0_invalid` 清零。脚本写的是固定值。只有确认当前运行在 Slot 1，才能按这篇文章的路径覆盖 Slot 0。如果板型、当前槽、目标卷或升级逻辑与上表不符，先停下来重新核对。
+
+### 第二次刷写会改动哪些卷
+
+| UBI 卷 | 第一次刷写后 | 第二次刷写后 |
+|---|---|---|
+| Slot 0 · `kernel` / `rootfs` | 原厂系统，等待覆盖 | **自编译 OpenWrt，当前启动** |
+| Slot 1 · `kernel2` / `rootfs2` | **官方过渡系统，当前启动** | 两个卷仍在，未验证回退 |
+| 共享的 `rootfs_data` | 保存可写数据 | 删除后重建，旧配置会丢失 |
+
+这也解释了为什么保留 Slot 1 仍然需要备份。即使能切回旧系统，它读到的共享数据卷也已经换过了。
 
 ### 36 MiB 镜像的容量怎么算
 
